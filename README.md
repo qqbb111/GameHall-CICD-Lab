@@ -10,7 +10,7 @@
 - ci-lab/pages.json 中的 revision 用于验证两次发布的变化；simulateMissingEntry 仅用于本仓库的入口缺失演练，正常值必须为 false。
 - 验证入口：pnpm verify:full；Pages 构建后运行 node scripts/prepare-pages.mjs。原始游戏说明保留如下。
 - 第二次发布 pages-v2 将首页标题从“游戏大厅”改为“桌游大厅”，用于直接观察推送后的网页自动更新；对应提交可在 deployment.json 核对。
-- 入口故障演练：临时将 simulateMissingEntry 设为 true，在 CI 构建后移走 index.html；预期入口检查失败、发布跳过，线上 pages-v2 保持不变。演练完成后恢复为 false。
+- 入口故障演练已完成：提交 6937e13 临时移走 index.html，[运行 46634210192](https://github.com/qqbb111/GameHall-CICD-Lab/actions/runs/46634210192) 在入口检查失败并跳过发布，线上 pages-v2 的提交与 HTML 校验值保持不变。当前已恢复 simulateMissingEntry=false，版本标识改为 pages-v3，用于验证恢复发布。
 
 
 GameHall 是一个浏览器棋牌桌游平台。开好友房，用邀请码邀请朋友，也可以直接进入单人练习。实时对局由服务端校验动作，断线后可恢复房间与棋局。
