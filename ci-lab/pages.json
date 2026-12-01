@@ -1,4 +1,4 @@
 {
   "revision": "pages-v2",
-  "simulateMissingEntry": false
+  "simulateMissingEntry": true
 }
