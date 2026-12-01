@@ -1,0 +1,22 @@
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import { App } from './App';
+import { ThemeProvider } from './Theme';
+import './font-faces.css';
+import './styles.css';
+import './room.css';
+import './table-games.css';
+import './practice.css';
+import './motion.css';
+
+const root = document.getElementById('root');
+
+if (!root) {
+  throw new Error('Root element was not found');
+}
+
+createRoot(root).render(
+  <StrictMode>
+    <ThemeProvider><App /></ThemeProvider>
+  </StrictMode>,
+);

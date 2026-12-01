@@ -1,0 +1,645 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { abortSplendorState, createSplendorState, splendorDefinition, createGomokuState, createQuoridorState, quoridorDefinition, createTwentyFourState, viewTwentyFourState, createConnectFourState, createReversiState, createDotsAndBoxesState, applyDotsAndBoxesAction, createTexasHoldemState, texasHoldemDefinition } from '@gamehall/game-core';
+import type { CommandAck, GameSnapshot, RoomSnapshot } from '@gamehall/protocol';
+import type { GameHallClient } from './gamehall-client';
+import { RoomPage } from './RoomPage';
+import { resultMessage } from './room-result';
+import { onlineGameHeading } from './online-game-heading';
+
+const state = createTwentyFourState([
+  { id: 0, suit: 'S', rank: 1 },
+  { id: 14, suit: 'H', rank: 2 },
+  { id: 28, suit: 'D', rank: 3 },
+  { id: 42, suit: 'C', rank: 4 },
+], '1*2*3*4', 1_000);
+const base = viewTwentyFourState(state, 1_000);
+
+const finishedViews = {
+  gomoku: { ...createGomokuState(0), phase: 'finished', result: { type: 'win', winner: 0, reason: 'disconnect' } },
+  'connect-four': { ...createConnectFourState(0), phase: 'finished', result: { type: 'win', winner: 0, reason: 'resign' } },
+  reversi: { ...createReversiState(0), phase: 'finished', result: { type: 'win', winner: 0, reason: 'score' } },
+  'dots-and-boxes': { ...createDotsAndBoxesState(0), phase: 'finished', result: { type: 'win', winner: 0, reason: 'score' } },
+  quoridor: { ...createQuoridorState(0), phase: 'finished', result: { type: 'win', winner: 0, reason: 'goal' }, legalMoves: [] },
+  'twenty-four': { ...base, phase: 'finished', winner: 0, finishReason: 'score' },
+} as const;
+
+const playableViews = {
+  gomoku: createGomokuState(0),
+  'connect-four': createConnectFourState(0),
+  reversi: createReversiState(0),
+  'dots-and-boxes': createDotsAndBoxesState(0),
+  quoridor: quoridorDefinition.viewFor(createQuoridorState(0), 0, 0),
+  'twenty-four': base,
+  splendor: splendorDefinition.viewFor(createSplendorState({ playerCount: 2 }), 0, 0),
+  'texas-holdem': texasHoldemDefinition.viewFor(createTexasHoldemState({ seats: [0, 1], dealerSeat: 0, rng: () => 0.2 }), 0, 0),
+};
+
+function playableClient(gameId: keyof typeof playableViews): GameHallClient {
+  const client = finishedClient('gomoku');
+  client.room = { ...client.room!, gameId, status: 'active', version: 1 };
+  client.game = { ...client.game!, gameId, status: 'active', version: 1, view: playableViews[gameId] } as GameSnapshot;
+  return client;
+}
+
+function finishedClient(gameId: keyof typeof finishedViews, rematchReady: [boolean, boolean] = [false, false], requestRematch = vi.fn().mockResolvedValue({ ok: true })): GameHallClient {
+  const room: RoomSnapshot = {
+    roomId: 'room', code: 'ABC234', gameId, status: 'finished', version: 7,
+    hostSeat: 0, mySeat: 0, pauseReason: null, restartDeadlineMs: null, serverTimeMs: 1_000,
+    members: [
+      { seat: 0, nickname: '我', ready: true, rematchReady: rematchReady[0], online: true, disconnectedAtMs: null, disconnectDeadlineMs: null },
+      { seat: 1, nickname: '好友', ready: true, rematchReady: rematchReady[1], online: true, disconnectedAtMs: null, disconnectDeadlineMs: null },
+    ],
+  };
+  const game: GameSnapshot = {
+    roomId: 'room', gameId, status: 'finished', version: 7, mySeat: 0,
+    view: finishedViews[gameId], serverTimeMs: 1_000,
+  };
+  return {
+    loading: false, connection: 'online', session: { sessionId: 'session', socketProof: 'A'.repeat(43), reconnectableRoomCode: null },
+    room, game, error: null, messages: [], messageToasts: [], clearError: vi.fn(), reconnect: vi.fn(),
+    createRoom: vi.fn(), joinRoom: vi.fn(), startRoom: vi.fn(), reopenRoom: vi.fn(), setReady: vi.fn(), leaveRoom: vi.fn(),
+    submitGameAction: vi.fn(), requestRematch, sendMessage: vi.fn(),
+  } as GameHallClient;
+}
+
+describe('online game turn headings', () => {
+  it('room recovery offers one manual reconnect after automatic attempts stop without changing the game', () => {
+    const client = playableClient('connect-four');
+    client.reconnect = vi.fn();
+    const savedRoom = client.room;
+    const savedGame = client.game;
+    const savedBoard = (client.game!.view as typeof playableViews['connect-four']).board;
+    expect(savedBoard).toHaveLength(42);
+    const rendered = render(<RoomPage client={client} />);
+    expect(screen.queryByRole('button', { name: '重新连接' })).not.toBeInTheDocument();
+
+    client.connection = 'offline';
+    rendered.rerender(<RoomPage client={client} />);
+    expect(screen.getByText('连接已中断，对局暂时不可操作')).toBeInTheDocument();
+    const retry = screen.getByRole('button', { name: '重新连接' });
+    expect(retry).toBeEnabled();
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+    expect(client.reconnect).toHaveBeenCalledTimes(1);
+    expect(client.room).toBe(savedRoom);
+    expect(client.game).toBe(savedGame);
+    expect((client.game!.view as typeof playableViews['connect-four']).board).toBe(savedBoard);
+
+    client.connection = 'connecting';
+    rendered.rerender(<RoomPage client={client} />);
+    expect(screen.getByRole('button', { name: '正在连接…' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '正在连接…' }));
+    expect(client.reconnect).toHaveBeenCalledTimes(1);
+    client.connection = 'offline';
+    rendered.rerender(<RoomPage client={client} />);
+    fireEvent.click(screen.getByRole('button', { name: '重新连接' }));
+    expect(client.reconnect).toHaveBeenCalledTimes(2);
+
+    client.connection = 'online';
+    rendered.rerender(<RoomPage client={client} />);
+    expect(screen.queryByRole('button', { name: /重新连接|正在连接/ })).not.toBeInTheDocument();
+    for (const pauseReason of ['disconnect', 'restart'] as const) {
+      client.room = { ...client.room!, status: 'paused', pauseReason };
+      rendered.rerender(<RoomPage client={client} />);
+      expect(screen.queryByRole('button', { name: /重新连接|正在连接/ })).not.toBeInTheDocument();
+      expect(screen.getByText(pauseReason === 'restart' ? '服务恢复后等待双方回来' : '好友暂时断线，对局已暂停')).toBeInTheDocument();
+    }
+    rendered.unmount();
+  });
+
+  it.each((Object.keys(playableViews) as Array<keyof typeof playableViews>).filter((gameId) => gameId !== 'twenty-four'))('%s distinguishes turn, pause and lost connection', (gameId) => {
+    const client = playableClient(gameId);
+    const original = client.game!.view as Record<string, unknown>;
+    const rendered = render(<RoomPage client={client} />);
+    const heading = () => screen.getByLabelText(gameId === 'connect-four' ? '四子连线对局' : gameId === 'reversi' ? '黑白棋对局' : gameId === 'dots-and-boxes' ? '点格棋对局' : gameId === 'gomoku' ? '五子棋对局' : gameId === 'quoridor' ? '路墙棋对局' : gameId === 'splendor' ? '璀璨宝石对局' : '德州扑克牌桌').querySelector('.surface-title h2');
+    for (const turn of [0, 1] as const) {
+      client.game = { ...client.game!, view: { ...original, turn } } as GameSnapshot;
+      rendered.rerender(<RoomPage client={client} />);
+      expect(heading()).toHaveTextContent(turn === 0 ? /轮到你|发牌中/ : /等待|发牌中/);
+      client.room = { ...client.room!, status: 'paused', pauseReason: 'disconnect' };
+      rendered.rerender(<RoomPage client={client} />);
+      expect(heading()).toHaveTextContent('好友暂时离线，对局已暂停');
+      client.connection = 'offline';
+      rendered.rerender(<RoomPage client={client} />);
+      expect(heading()).toHaveTextContent('正在恢复连接与对局');
+      client.connection = 'online';
+      client.room = { ...client.room!, status: 'active', pauseReason: null };
+    }
+    rendered.unmount();
+  });
+
+  it('finish, availability and current action confirmation have stable priority', () => {
+    expect(onlineGameHeading(true, '本局结束', 'reconnecting', true, '轮到你')).toBe('本局结束');
+    expect(onlineGameHeading(false, '', 'reconnecting', true, '轮到你')).toBe('正在恢复连接与对局');
+    expect(onlineGameHeading(false, '', 'paused-restart', true, '轮到你')).toBe('等待大家回到对局');
+    expect(onlineGameHeading(false, '', 'paused-peer', true, '等待好友')).toBe('好友暂时离线，对局已暂停');
+    expect(onlineGameHeading(false, '', null, true, '轮到你')).toBe('正在确认你的操作');
+    expect(onlineGameHeading(false, '', undefined, false, '等待电脑')).toBe('等待电脑');
+  });
+
+  it('game action alone shows confirmation, locks duplicate moves and ignores a late old-room result', async () => {
+    const client = playableClient('connect-four');
+    let resolveFirst!: (result: { ok: true }) => void;
+    let resolveSecond!: (result: { ok: true }) => void;
+    client.submitGameAction = vi.fn()
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSecond = resolve; }));
+    client.sendMessage = vi.fn().mockResolvedValue({ ok: true });
+    const rendered = render(<RoomPage client={client} />);
+    fireEvent.click(screen.getByRole('button', { name: '发送 👍' }));
+    await waitFor(() => expect(client.sendMessage).toHaveBeenCalledTimes(1));
+    expect(screen.getByLabelText('四子连线对局').querySelector('h2')).toHaveTextContent('轮到你投放棋子');
+    fireEvent.click(screen.getByRole('button', { name: /投放第 1 列/ }));
+    expect(screen.getByLabelText('四子连线对局').querySelector('h2')).toHaveTextContent('正在确认你的操作');
+    expect(screen.getByRole('button', { name: /投放第 2 列/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: /投放第 2 列/ }));
+    expect(client.submitGameAction).toHaveBeenCalledTimes(1);
+    client.room = { ...client.room!, roomId: 'new-room', code: 'XYZ789' };
+    client.game = { ...client.game!, roomId: 'new-room' };
+    rendered.rerender(<RoomPage client={client} />);
+    fireEvent.click(screen.getByRole('button', { name: /投放第 2 列/ }));
+    expect(client.submitGameAction).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText('四子连线对局').querySelector('h2')).toHaveTextContent('正在确认你的操作');
+    await act(async () => resolveFirst({ ok: true }));
+    expect(screen.getByLabelText('四子连线对局').querySelector('h2')).toHaveTextContent('正在确认你的操作');
+    await act(async () => resolveSecond({ ok: true }));
+    expect(screen.getByLabelText('四子连线对局').querySelector('h2')).toHaveTextContent('轮到你投放棋子');
+    rendered.unmount();
+  });
+
+  it('a rejected action acknowledgement releases the board; a paused 24-point question keeps its title', async () => {
+    const client = playableClient('connect-four');
+    client.submitGameAction = vi.fn().mockResolvedValueOnce({ ok: false, error: { commandId: null, event: 'game:action', code: 'ACTION_REJECTED', message: '请重试', retryable: false } });
+    const rendered = render(<RoomPage client={client} />);
+    fireEvent.click(screen.getByRole('button', { name: /投放第 1 列/ }));
+    await waitFor(() => expect(screen.getByLabelText('四子连线对局').querySelector('h2')).toHaveTextContent('轮到你投放棋子'));
+    expect(screen.getByRole('button', { name: /投放第 2 列/ })).toBeEnabled();
+    rendered.unmount();
+
+    const challenge = finishedClient('twenty-four');
+    challenge.room = { ...challenge.room!, status: 'paused', pauseReason: 'disconnect' };
+    challenge.game = { ...challenge.game!, status: 'paused', view: base };
+    render(<RoomPage client={challenge} />);
+    expect(screen.getByLabelText('24点速度对决').querySelector('.surface-title h2')).toHaveTextContent('抢先算出 24');
+    expect(screen.getByText('好友暂时断线，对局已暂停')).toBeInTheDocument();
+  });
+
+  it('a new same-room snapshot remains locked until its original acknowledgement settles', async () => {
+    const client = playableClient('connect-four');
+    let resolveAction!: (result: { ok: true }) => void;
+    client.submitGameAction = vi.fn(() => new Promise<{ ok: true }>((resolve) => { resolveAction = resolve; }));
+    const rendered = render(<RoomPage client={client} />);
+    fireEvent.click(screen.getByRole('button', { name: /投放第 1 列/ }));
+    expect(screen.getByLabelText('四子连线对局').querySelector('h2')).toHaveTextContent('正在确认你的操作');
+    client.game = { ...client.game!, version: 2 };
+    rendered.rerender(<RoomPage client={client} />);
+    expect(screen.getByLabelText('四子连线对局').querySelector('h2')).toHaveTextContent('正在确认你的操作');
+    expect(screen.getByRole('button', { name: /投放第 2 列/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: /投放第 2 列/ }));
+    expect(client.submitGameAction).toHaveBeenCalledTimes(1);
+    await act(async () => resolveAction({ ok: true }));
+    expect(screen.getByLabelText('四子连线对局').querySelector('h2')).toHaveTextContent('轮到你投放棋子');
+    rendered.unmount();
+  });
+
+  it.each([true, false])('dots scoring snapshot arriving before %s acknowledgement holds the extra turn', async (accepted) => {
+    let dots = createDotsAndBoxesState(1);
+    for (const [actor, orientation, row, col] of [[1, 'H', 0, 0], [0, 'V', 0, 0], [1, 'H', 1, 0]] as const) {
+      const move = applyDotsAndBoxesAction(dots, actor, { type: 'drawEdge', orientation, row, col });
+      expect(move.ok).toBe(true);
+      if (move.ok) dots = move.state;
+    }
+    const next = applyDotsAndBoxesAction(dots, 0, { type: 'drawEdge', orientation: 'V', row: 0, col: 1 });
+    expect(next.ok).toBe(true);
+    if (!next.ok) return;
+    expect(next.state.turn).toBe(0);
+    expect(next.state.lastBoxes).toEqual([0]);
+
+    const client = playableClient('dots-and-boxes');
+    client.game = { ...client.game!, view: dots };
+    let resolveAction!: (result: CommandAck) => void;
+    client.submitGameAction = vi.fn(() => new Promise<CommandAck>((resolve) => { resolveAction = resolve; }));
+    const rendered = render(<RoomPage client={client} />);
+    fireEvent.click(screen.getByRole('button', { name: /竖边，第 1 行第 2 列/ }));
+    expect(client.submitGameAction).toHaveBeenCalledTimes(1);
+    client.game = { ...client.game!, version: 2, view: next.state };
+    rendered.rerender(<RoomPage client={client} />);
+    expect(screen.getByLabelText('点格棋对局').querySelector('h2')).toHaveTextContent('正在确认你的操作');
+    expect(screen.getByRole('button', { name: /横边，第 1 行第 2 列/ })).toBeDisabled();
+    client.room = { ...client.room!, status: 'paused', pauseReason: 'disconnect' };
+    rendered.rerender(<RoomPage client={client} />);
+    expect(screen.getByLabelText('点格棋对局').querySelector('h2')).toHaveTextContent('好友暂时离线，对局已暂停');
+    client.connection = 'offline';
+    rendered.rerender(<RoomPage client={client} />);
+    expect(screen.getByLabelText('点格棋对局').querySelector('h2')).toHaveTextContent('正在恢复连接与对局');
+    client.connection = 'online';
+    client.room = { ...client.room!, status: 'active', pauseReason: null };
+    rendered.rerender(<RoomPage client={client} />);
+    expect(screen.getByLabelText('点格棋对局').querySelector('h2')).toHaveTextContent('正在确认你的操作');
+    fireEvent.click(screen.getByRole('button', { name: /横边，第 1 行第 2 列/ }));
+    expect(client.submitGameAction).toHaveBeenCalledTimes(1);
+    await act(async () => resolveAction(accepted ? { ok: true } : { ok: false, error: { commandId: null, event: 'game:action', code: 'ACTION_REJECTED', message: '请重试', retryable: false } }));
+    expect(screen.getByLabelText('点格棋对局').querySelector('h2')).toHaveTextContent('你获得 1 分，继续画边');
+    expect(screen.getByRole('button', { name: /横边，第 1 行第 2 列/ })).toBeEnabled();
+    rendered.unmount();
+  });
+
+  it('an unmounted room ignores its late action acknowledgement', async () => {
+    const client = playableClient('connect-four');
+    let resolveAction!: (result: { ok: true }) => void;
+    client.submitGameAction = vi.fn(() => new Promise<{ ok: true }>((resolve) => { resolveAction = resolve; }));
+    const rendered = render(<RoomPage client={client} />);
+    fireEvent.click(screen.getByRole('button', { name: /投放第 1 列/ }));
+    rendered.unmount();
+    await act(async () => resolveAction({ ok: true }));
+  });
+});
+
+describe('RoomPage result copy', () => {
+  it('璀璨宝石四座等待区由房主确认开局，中止可保留邀请码返回等待区', async () => {
+    const client = finishedClient('gomoku');
+    client.room = { ...client.room!, gameId: 'splendor', status: 'waiting', members: client.room!.members.map(member => ({ ...member, ready: member.seat !== 0 })) };
+    client.game = null;
+    client.startRoom = vi.fn().mockResolvedValue({ ok: true }); client.reopenRoom = vi.fn().mockResolvedValue({ ok: true });
+    const rendered = render(<RoomPage client={client} />);
+    expect(rendered.container.querySelectorAll('.waiting-seats .player-card')).toHaveLength(4);
+    expect(screen.queryByRole('button', { name: '我准备好了' })).not.toBeInTheDocument();
+    expect(screen.getAllByText('房主 · 等待开局')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: '开始游戏' }));
+    await waitFor(() => expect(client.startRoom).toHaveBeenCalledTimes(1));
+    client.room = { ...client.room!, status: 'finished' };
+    const state = abortSplendorState(createSplendorState({ playerCount: 2 }), 'disconnect');
+    client.game = { gameId: 'splendor', roomId: 'room', status: 'finished', version: 8, mySeat: 0, view: splendorDefinition.viewFor(state, 0, 0), serverTimeMs: 1000 };
+    rendered.rerender(<RoomPage client={client} />);
+    expect(screen.getByText(/中止.*不计胜负/, { selector: '.room-result-status' })).toHaveAttribute('role', 'status');
+    const standings = screen.getByLabelText('本局分数');
+    expect(standings).toHaveTextContent('0 分');
+    expect(standings).toHaveAttribute('popover', 'auto');
+    expect(screen.getByRole('button', { name: '本局分数' })).toHaveAttribute('popovertarget', standings.id);
+    const reopen = screen.getByRole('button', { name: '保留邀请码，返回等待区' });
+    expect(screen.getByRole('banner')).toContainElement(reopen);
+    fireEvent.click(reopen);
+    await waitFor(() => expect(client.reopenRoom).toHaveBeenCalledTimes(1));
+    client.room = { ...client.room!, mySeat: 1 };
+    rendered.rerender(<RoomPage client={client} />);
+    expect(screen.queryByRole('button', { name: '保留邀请码，返回等待区' })).not.toBeInTheDocument();
+    expect(screen.getByRole('banner')).toHaveTextContent('等待房主');
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('房主单按钮随人数、在线和准备状态变化，开局等待中防止重复提交', async () => {
+    const client = finishedClient('gomoku');
+    const members = client.room!.members.map(member => ({ ...member, ready: false }));
+    client.room = { ...client.room!, gameId: 'splendor', status: 'waiting', members: members.slice(0, 1) };
+    client.game = null;
+    let finish!: () => void;
+    client.startRoom = vi.fn(() => new Promise<{ ok: true }>(resolve => { finish = () => resolve({ ok: true }); }));
+    const rendered = render(<RoomPage client={client} />);
+    expect(screen.getByRole('button', { name: '等待好友加入' })).toBeDisabled();
+    client.room = { ...client.room, members };
+    rendered.rerender(<RoomPage client={client} />);
+    expect(screen.getByRole('button', { name: '等待其他成员准备' })).toBeDisabled();
+    client.room.members = members.map(member => ({ ...member, ready: true, online: member.seat === 0 }));
+    rendered.rerender(<RoomPage client={client} />);
+    expect(screen.getByRole('button', { name: '等待成员上线' })).toBeDisabled();
+    client.connection = 'offline';
+    rendered.rerender(<RoomPage client={client} />);
+    expect(screen.getByRole('button', { name: '等待连接恢复' })).toBeDisabled();
+    client.connection = 'online';
+    client.room.members = members.map(member => ({ ...member, ready: member.seat !== 0 }));
+    rendered.rerender(<RoomPage client={client} />);
+    fireEvent.click(screen.getByRole('button', { name: '开始游戏' }));
+    const pending = screen.getByRole('button', { name: '正在开局…' });
+    expect(pending).toBeDisabled();
+    fireEvent.click(pending);
+    expect(client.startRoom).toHaveBeenCalledTimes(1);
+    await act(async () => finish());
+  });
+
+  it('普通成员可取消准备，房主交接后切换为单个开局按钮', async () => {
+    const client = finishedClient('gomoku');
+    client.room = { ...client.room!, gameId: 'splendor', status: 'waiting', hostSeat: 1 };
+    client.game = null;
+    client.setReady = vi.fn().mockResolvedValue({ ok: true });
+    const rendered = render(<RoomPage client={client} />);
+    fireEvent.click(screen.getByRole('button', { name: /已准备，点击取消/ }));
+    await waitFor(() => expect(client.setReady).toHaveBeenCalledWith(false));
+    client.room = { ...client.room, hostSeat: 0 };
+    rendered.rerender(<RoomPage client={client} />);
+    expect(screen.getByRole('button', { name: '开始游戏' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: /已准备，点击取消/ })).not.toBeInTheDocument();
+  });
+
+  it('24 点按真实终局原因展示胜负，恢复超时仍产生可见结果', () => {
+    expect(resultMessage('twenty-four', { ...base, phase: 'finished', winner: 0, finishReason: 'score' }, 0)).toContain('5 分');
+    expect(resultMessage('twenty-four', { ...base, phase: 'finished', winner: 1, finishReason: 'resign' }, 0)).toContain('认输');
+    expect(resultMessage('twenty-four', { ...base, phase: 'finished', winner: 0, finishReason: 'disconnect' }, 0)).toContain('超时未重连');
+    expect(resultMessage('twenty-four', { ...base, phase: 'finished', winner: null, finishReason: 'restart_timeout' }, 0)).toContain('和局');
+  });
+
+  it('德州扑克只在整局冠军产生后显示终局文案', () => {
+    expect(resultMessage('texas-holdem', { result: null }, 0)).toBeNull();
+    expect(resultMessage('texas-holdem', { result: { type: 'completed', winner: 0, handsPlayed: 6, finalStacks: [] } }, 0)).toContain('6 手');
+    expect(resultMessage('texas-holdem', { result: { type: 'completed', winner: 1, handsPlayed: 6, finalStacks: [] } }, 0)).toContain('最终冠军');
+    expect(resultMessage('texas-holdem', { result: { type: 'aborted', reason: 'disconnect' } }, 0)).toContain('整局中止');
+  });
+
+  it.each([
+    ['gomoku', '五子棋对局'],
+    ['connect-four', '四子连线对局'],
+    ['reversi', '黑白棋对局'],
+    ['dots-and-boxes', '点格棋对局'],
+    ['quoridor', '路墙棋对局'],
+    ['twenty-four', '24点速度对决'],
+  ] as const)('%s 终局复用标题和顶部操作区，棋盘舞台保持原节点', (gameId, surfaceLabel) => {
+    const rendered = render(<RoomPage client={playableClient(gameId)} />);
+    const surface = screen.getByLabelText(surfaceLabel);
+    const stage = surface.closest('.game-stage');
+    const title = rendered.container.querySelector('.room-heading');
+    const finished = finishedClient(gameId);
+    rendered.rerender(<RoomPage client={finished} />);
+    expect(title).toContainElement(screen.getByText(resultMessage(gameId, finished.game!.view, 0)!));
+    expect(screen.getByLabelText(surfaceLabel)).toBe(surface);
+    expect(surface.closest('.game-stage')).toBe(stage);
+    expect(Array.from(stage!.children)).toEqual([surface]);
+    expect(screen.getByRole('banner')).toContainElement(screen.getByRole('button', { name: /再来一局/ }));
+  });
+
+  it('进入新房间时回到顶部并聚焦状态标题，后续快照不抢回焦点', () => {
+    const client = finishedClient('gomoku');
+    document.documentElement.scrollTop = 650;
+    const rendered = render(<RoomPage client={client} />);
+    const heading = screen.getByRole('heading', { level: 1 });
+    expect(document.documentElement.scrollTop).toBe(0);
+    expect(heading).toHaveFocus();
+    const copy = screen.getByRole('button', { name: '复制六位房间码' });
+    copy.focus();
+    client.room = { ...client.room!, version: 8 };
+    rendered.rerender(<RoomPage client={client} />);
+    expect(copy).toHaveFocus();
+    client.room = { ...client.room!, roomId: 'next-room', code: 'XYZ789' };
+    rendered.rerender(<RoomPage client={client} />);
+    expect(heading).toHaveFocus();
+  });
+
+  it('空闲房间不启动时钟，规则与操作由顶栏的同一个浮层提供', () => {
+    const interval = vi.spyOn(window, 'setInterval');
+    const client = finishedClient('gomoku');
+    client.room = { ...client.room!, status: 'waiting' };
+    client.game = null;
+    render(<RoomPage client={client} />);
+    expect(interval.mock.calls.some(([, delay]) => delay === 200 || delay === 1_000)).toBe(false);
+    const trigger = screen.getByRole('button', { name: '玩法规则' });
+    const guide = screen.getByLabelText<HTMLDialogElement>('五子棋玩法', { selector: 'dialog' });
+    expect(trigger.closest('header')).not.toBeNull();
+    expect(trigger).toHaveAttribute('aria-controls', guide.id);
+    expect(guide).not.toHaveAttribute('open');
+    expect(guide).toHaveTextContent('先将五枚己方棋子');
+    expect(guide).toHaveTextContent('点击交叉点落子');
+    // jsdom does not implement the browser's modal dialog lifecycle.
+    guide.showModal = () => { guide.setAttribute('open', ''); };
+    guide.close = () => { guide.removeAttribute('open'); };
+    fireEvent.click(trigger);
+    expect(guide).toHaveAttribute('open');
+    fireEvent.click(screen.getByText('操作'));
+    expect(guide).toHaveAttribute('open');
+    fireEvent.click(screen.getByRole('button', { name: '关闭玩法规则' }));
+    expect(guide).not.toHaveAttribute('open');
+    fireEvent.click(trigger);
+    fireEvent.click(guide);
+    expect(guide).not.toHaveAttribute('open');
+    expect(screen.queryByText('五子棋怎么玩')).not.toBeInTheDocument();
+  });
+
+  it('成员加入时保持原等待区，手机默认折叠消息并保留规则入口', () => {
+    vi.stubGlobal('innerWidth', 390);
+    try {
+      const client = finishedClient('gomoku');
+      const [host, guest] = client.room!.members;
+      client.room = { ...client.room!, status: 'waiting', members: [{ ...host!, ready: false }] };
+      client.game = null;
+      const { rerender } = render(<RoomPage client={client} />);
+      const waiting = screen.getByRole('region', { name: '把邀请链接发给好友' });
+      const messages = screen.getByText('房间消息').closest('details');
+      expect(messages).not.toHaveAttribute('open');
+      expect(screen.getByRole('button', { name: '玩法规则' })).toBeInTheDocument();
+      client.room = { ...client.room, members: [{ ...host!, ready: false }, { ...guest!, ready: false }] };
+      rerender(<RoomPage client={client} />);
+      expect(screen.getByRole('region', { name: '两位玩家已经到齐' })).toBe(waiting);
+      expect(screen.getByRole('button', { name: '我准备好了' })).toBeEnabled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('聊天新消息只跟随记录区，回看时不拉走当前位置', () => {
+    const client = playableClient('quoridor');
+    const { rerender } = render(<RoomPage client={client} />);
+    const log = screen.getByLabelText('房间消息记录');
+    const input = screen.getByLabelText('发一条消息');
+    const first = { messageId: 'first', roomId: 'room', seat: 1 as const, nickname: '好友', content: '👍', sentAtMs: 1_000 };
+    let contentHeight = 240;
+    Object.defineProperties(log, { clientHeight: { value: 140 }, scrollHeight: { get: () => contentHeight } });
+    client.messages = [first];
+    rerender(<RoomPage client={client} />);
+    expect(log.scrollTop).toBe(240);
+    expect(screen.getByLabelText('发一条消息')).toBe(input);
+    contentHeight = 265;
+    client.messages = [{ ...first, messageId: 'replacement' }];
+    rerender(<RoomPage client={client} />);
+    expect(log.scrollTop).toBe(265);
+    log.scrollTop = 0;
+    fireEvent.scroll(log);
+    contentHeight = 310;
+    client.messages = [...client.messages, { ...first, messageId: 'second', content: '👏' }];
+    rerender(<RoomPage client={client} />);
+    expect(screen.getByLabelText('房间消息记录')).toBe(log);
+    expect(log).toHaveTextContent('👏');
+    expect(log.scrollTop).toBe(0);
+  });
+
+  it('德州扑克多人等待区提示由房主开局', () => {
+    const client = finishedClient('gomoku');
+    client.room = { ...client.room!, gameId: 'texas-holdem', status: 'waiting' };
+    client.game = null;
+    render(<RoomPage client={client} />);
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('等待准备与房主开局');
+  });
+
+  it('复赛按钮常驻显示双方同意人数，并支持本端同意与撤回', async () => {
+    const requestRematch = vi.fn().mockResolvedValue({ ok: true });
+    const rendered = render(<RoomPage client={finishedClient('gomoku', [false, false], requestRematch)} />);
+    const initialButton = screen.getByRole('button', { name: /再来一局.*同意人数 0\/2/ });
+    expect(initialButton).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(initialButton);
+    await waitFor(() => expect(requestRematch).toHaveBeenLastCalledWith(true));
+
+    rendered.rerender(<RoomPage client={finishedClient('gomoku', [false, true], requestRematch)} />);
+    expect(screen.getByRole('button', { name: /再来一局.*同意人数 1\/2/ })).toHaveAttribute('aria-pressed', 'false');
+
+    rendered.rerender(<RoomPage client={finishedClient('gomoku', [true, false], requestRematch)} />);
+    const readyButton = screen.getByRole('button', { name: /已同意再来一局.*同意人数 1\/2/ });
+    expect(readyButton).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(readyButton);
+    await waitFor(() => expect(requestRematch).toHaveBeenLastCalledWith(false));
+  });
+
+  it('本端重连到仍暂停的 24 点房时按权威快照重锚并冻结题钟', () => {
+    vi.useFakeTimers();
+    const room = (status: RoomSnapshot['status'], serverTimeMs: number): RoomSnapshot => ({
+      roomId: 'room', code: 'ABC234', gameId: 'twenty-four', status, version: 1,
+      hostSeat: 0, mySeat: 0, pauseReason: status === 'paused' ? 'disconnect' : null,
+      restartDeadlineMs: null, serverTimeMs,
+      members: [
+        { seat: 0, nickname: '我', ready: true, rematchReady: false, online: true, disconnectedAtMs: null, disconnectDeadlineMs: null },
+        { seat: 1, nickname: '好友', ready: true, rematchReady: false, online: status !== 'paused', disconnectedAtMs: status === 'paused' ? serverTimeMs : null, disconnectDeadlineMs: status === 'paused' ? serverTimeMs + 60_000 : null },
+      ],
+    });
+    const game = (status: GameSnapshot['status'], serverTimeMs: number): GameSnapshot => ({
+      roomId: 'room', gameId: 'twenty-four', status, version: 1, mySeat: 0,
+      view: { ...base, deadlineAtMs: 31_000, serverNowMs: serverTimeMs }, serverTimeMs,
+    });
+    const client = (connection: GameHallClient['connection'], roomValue: RoomSnapshot, gameValue: GameSnapshot): GameHallClient => ({
+      loading: false, connection, session: { sessionId: 'session', socketProof: 'A'.repeat(43), reconnectableRoomCode: null },
+      room: roomValue, game: gameValue, error: null, messages: [], messageToasts: [], clearError: vi.fn(), reconnect: vi.fn(),
+      createRoom: vi.fn(), joinRoom: vi.fn(), startRoom: vi.fn(), reopenRoom: vi.fn(), setReady: vi.fn(), leaveRoom: vi.fn(),
+      submitGameAction: vi.fn(), requestRematch: vi.fn(), sendMessage: vi.fn(),
+    }) as GameHallClient;
+
+    const activeRoom = room('active', 1_000);
+    const activeGame = game('active', 1_000);
+    const rendered = render(<RoomPage client={client('online', activeRoom, activeGame)} />);
+    act(() => vi.advanceTimersByTime(1_000));
+    expect(screen.getByRole('timer')).toHaveAccessibleName('本题剩余 29 秒');
+
+    rendered.rerender(<RoomPage client={client('offline', activeRoom, activeGame)} />);
+    act(() => vi.advanceTimersByTime(10_000));
+    expect(screen.getByRole('timer')).toHaveAccessibleName('本题剩余 29 秒');
+
+    rendered.rerender(<RoomPage client={client('online', room('paused', 11_000), game('paused', 11_000))} />);
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.getByRole('timer')).toHaveAccessibleName('本题剩余 20 秒');
+  });
+
+  it('分别复制完整邀请链接和六位房间码', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    const room: RoomSnapshot = {
+      roomId: 'room', code: 'ABC234', gameId: 'gomoku', status: 'waiting', version: 1,
+      hostSeat: 0, mySeat: 0, pauseReason: null, restartDeadlineMs: null, serverTimeMs: 1_000,
+      members: [
+        { seat: 0, nickname: '我', ready: false, rematchReady: false, online: true, disconnectedAtMs: null, disconnectDeadlineMs: null },
+      ],
+    };
+    const client = {
+      loading: false, connection: 'online', session: { sessionId: 'session', socketProof: 'A'.repeat(43), reconnectableRoomCode: null },
+      room, game: null, error: null, messages: [], messageToasts: [], clearError: vi.fn(), reconnect: vi.fn(),
+      createRoom: vi.fn(), joinRoom: vi.fn(), startRoom: vi.fn(), reopenRoom: vi.fn(), setReady: vi.fn(), leaveRoom: vi.fn(),
+      submitGameAction: vi.fn(), requestRematch: vi.fn(), sendMessage: vi.fn(),
+    } as GameHallClient;
+
+    render(<RoomPage client={client} />);
+    fireEvent.click(screen.getByRole('button', { name: '复制邀请链接' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${window.location.origin}${window.location.pathname}?room=ABC234`));
+    fireEvent.click(screen.getByRole('button', { name: '复制六位房间码' }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith('ABC234'));
+  });
+
+  it('品牌与离开按钮复用同一确认流程，并支持 Escape 与焦点恢复', async () => {
+    const room: RoomSnapshot = {
+      roomId: 'room', code: 'ABC234', gameId: 'gomoku', status: 'waiting', version: 1,
+      hostSeat: 0, mySeat: 0, pauseReason: null, restartDeadlineMs: null, serverTimeMs: 1_000,
+      members: [{ seat: 0, nickname: '我', ready: false, rematchReady: false, online: true, disconnectedAtMs: null, disconnectDeadlineMs: null }],
+    };
+    const leaveRoom = vi.fn().mockResolvedValue({ ok: true });
+    const client = {
+      loading: false, connection: 'online', session: { sessionId: 'session', socketProof: 'A'.repeat(43), reconnectableRoomCode: null },
+      room, game: null, error: null, messages: [], messageToasts: [], clearError: vi.fn(), reconnect: vi.fn(),
+      createRoom: vi.fn(), joinRoom: vi.fn(), startRoom: vi.fn(), reopenRoom: vi.fn(), setReady: vi.fn(), leaveRoom,
+      submitGameAction: vi.fn(), requestRematch: vi.fn(), sendMessage: vi.fn(),
+    } as GameHallClient;
+
+    render(<RoomPage client={client} />);
+    const brand = screen.getByRole('button', { name: '返回主界面并离开房间' });
+    fireEvent.click(brand);
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('确认离开房间');
+    const close = screen.getByRole('button', { name: '关闭确认窗口' });
+    close.focus();
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(screen.getByRole('button', { name: '确认离开' })).toHaveFocus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(close).toHaveFocus();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+    expect(brand).toHaveFocus();
+
+    fireEvent.click(screen.getByRole('button', { name: '离开房间' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认离开' }));
+    await waitFor(() => expect(leaveRoom).toHaveBeenCalledTimes(1));
+  });
+
+  it('确认提交等待期间 Tab 留在禁用按钮的对话框内，Escape 不提前关闭', async () => {
+    let resolveLeave!: (value: { ok: true }) => void;
+    const leaveRoom = vi.fn(() => new Promise<{ ok: true }>((resolve) => { resolveLeave = resolve; }));
+    const client = finishedClient('gomoku');
+    client.leaveRoom = leaveRoom;
+    const rendered = render(<RoomPage client={client} />);
+    const trigger = screen.getByRole('button', { name: '离开房间' });
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole('button', { name: '确认离开' }));
+    const dialog = screen.getByRole('alertdialog');
+    expect(leaveRoom).toHaveBeenCalledTimes(1);
+    expect(dialog.querySelectorAll('button:not(:disabled)')).toHaveLength(0);
+    expect(dialog).toHaveFocus();
+    screen.getByRole('heading', { level: 1 }).focus();
+    expect(dialog).not.toHaveFocus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(dialog).toHaveFocus();
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(dialog).toHaveFocus();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(dialog).toBeInTheDocument();
+    await act(async () => resolveLeave({ ok: true }));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+    rendered.unmount();
+  });
+
+  it('认输只提交 resign，并支持八个快捷表情和 100 字自定义消息', async () => {
+    const room: RoomSnapshot = {
+      roomId: 'room', code: 'ABC234', gameId: 'gomoku', status: 'active', version: 3,
+      hostSeat: 0, mySeat: 0, pauseReason: null, restartDeadlineMs: null, serverTimeMs: 1_000,
+      members: [
+        { seat: 0, nickname: '我', ready: true, rematchReady: false, online: true, disconnectedAtMs: null, disconnectDeadlineMs: null },
+        { seat: 1, nickname: '好友', ready: true, rematchReady: false, online: true, disconnectedAtMs: null, disconnectDeadlineMs: null },
+      ],
+    };
+    const submitGameAction = vi.fn().mockResolvedValue({ ok: true });
+    const sendMessage = vi.fn().mockResolvedValue({ ok: true });
+    const client = {
+      loading: false, connection: 'online', session: { sessionId: 'session', socketProof: 'A'.repeat(43), reconnectableRoomCode: null },
+      room, game: null, error: null, messages: [], messageToasts: [], clearError: vi.fn(), reconnect: vi.fn(),
+      createRoom: vi.fn(), joinRoom: vi.fn(), startRoom: vi.fn(), reopenRoom: vi.fn(), setReady: vi.fn(), leaveRoom: vi.fn(),
+      submitGameAction, requestRematch: vi.fn(), sendMessage,
+    } as GameHallClient;
+
+    render(<RoomPage client={client} />);
+    expect(screen.getAllByRole('button', { name: /发送 [👍👏😄🤔🔥🎉😮😭]/u })).toHaveLength(8);
+    fireEvent.click(screen.getByRole('button', { name: '认输' }));
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('你仍会留在房间查看结算');
+    fireEvent.click(screen.getByRole('button', { name: '确认认输' }));
+    await waitFor(() => expect(submitGameAction).toHaveBeenCalledWith({ type: 'resign' }));
+
+    fireEvent.click(screen.getByRole('button', { name: '发送 🎉' }));
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledWith('🎉'));
+    const input = screen.getByLabelText('发一条消息');
+    fireEvent.change(input, { target: { value: '棋'.repeat(101) } });
+    expect(screen.getByText('100 / 100')).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledWith('棋'.repeat(100)));
+  });
+});

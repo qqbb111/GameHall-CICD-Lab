@@ -1,0 +1,12 @@
+.lights-feedback, .lights-result { display: grid; gap: 3px; margin: 0 0 var(--space-3); padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius); color: var(--primary); background: var(--surface-green); font-size: .86rem; line-height: 1.55; }
+.lights-result span { color: var(--muted); }
+.practice-level-controls > .practice-actions { margin: 0 0 var(--space-3); }
+.lights-board-wrap { display: flex; justify-content: center; width: 100%; min-width: 0; padding: 6px 0; }
+.lights-board { width: min(100%,360px); display: grid; gap: 4px; padding: 6px; border: 3px solid #bd965a; border-radius: 8px; background: #17372d; box-shadow: 0 3px 0 #70502e, 0 5px 9px #04181244; }
+.lights-row { display: grid; grid-template-columns: repeat(var(--lights-size), minmax(0,1fr)); gap: 4px; }
+.lights-cell { position: relative; display: grid; place-items: center; min-width: 0; min-height: 44px; aspect-ratio: 1; border: 1px solid #719377; border-radius: 6px; color: #acc6a8; background: linear-gradient(145deg,#264d3d,#193b31); box-shadow: inset 0 2px 7px #071c1680; touch-action: manipulation; transition: background var(--motion-fast), box-shadow var(--motion-fast); }
+.lights-cell span { font-size: clamp(28px,5vw,43px); line-height: 1; }
+.lights-cell.is-lit { border-color: #ffdb83; color: #fff0b5; background: radial-gradient(circle,#e5a747 0%,#b87431 42%,#634925 100%); box-shadow: inset 0 0 0 3px #ffe9a44d, 0 0 5px #f6c26966; }
+.lights-cell.is-hint { outline: 3px dashed #fff9c7; outline-offset: -7px; }
+.lights-cell:hover { border-color: #e7c579; }
+@media (max-width: 360px) { .lights-board { padding: 4px; }.lights-cell { min-height: 44px; } }
