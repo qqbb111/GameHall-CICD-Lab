@@ -446,7 +446,7 @@ export function HomePage({ client, onPractice, initialCatalog, onCatalogChange, 
         <main id="top">
           <section className="hero" aria-labelledby="lobby-title">
             <span className="hero-watermark" aria-hidden="true">棋</span>
-            <h1 id="lobby-title" className="lobby-title" tabIndex={-1}>游戏大厅</h1>
+            <h1 id="lobby-title" className="lobby-title" tabIndex={-1}>桌游大厅</h1>
             <div className="hero-actions">
               <button className="hero-route hero-solo-link" type="button" onClick={(event) => jumpToCatalog(event, 'solo')}>
                 <Dices aria-hidden="true" size={22} /> <span>单人先玩一局</span> <ArrowRight aria-hidden="true" size={18} />

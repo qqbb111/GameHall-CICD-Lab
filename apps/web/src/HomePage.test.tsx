@@ -400,7 +400,7 @@ describe('HomePage', () => {
 
   it('大厅用清楚的模式分区与精简标题保留可访问入口', () => {
     const { container } = render(<HomePage client={clientStub()} />);
-    expect(screen.getByRole('heading', { level: 1, name: '游戏大厅' })).toHaveAttribute('tabindex', '-1');
+    expect(screen.getByRole('heading', { level: 1, name: '桌游大厅' })).toHaveAttribute('tabindex', '-1');
     expect(screen.getByRole('region', { name: '单人游乐区' })).toBeInTheDocument();
     expect(screen.getByRole('region', { name: '好友对局' })).toBeInTheDocument();
     expect(screen.queryByLabelText('你的昵称')).not.toBeInTheDocument();
