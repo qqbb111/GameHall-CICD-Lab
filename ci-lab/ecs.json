@@ -1,4 +1,4 @@
 {
-  "revision": "ecs-v3",
-  "simulateHealthFailure": false
+  "revision": "ecs-health-fault",
+  "simulateHealthFailure": true
 }
