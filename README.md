@@ -401,7 +401,7 @@ Web 测试最多并行使用 4 个 worker，测试文件彼此隔离，避免同
 
 此仓库是独立的课程实验副本。`.github/workflows/ci.yml` 在 push/PR 时运行 Ubuntu、Windows 完整检查；仅 main push 且两个平台通过后，分别发布 Pages 和 ECS。ECS 使用根路径构建，Pages 使用项目子路径，两个产物分开生成。
 
-ECS 使用 Alibaba Cloud Linux 3、Node 24.15.0、Nginx、systemd 和 SQLite。构建与测试均在 GitHub runner 完成；服务器只解压 Linux 发布包并运行服务，数据库固定存放于 `/var/lib/gamehall-lab`。打包脚本携带锁定的生产依赖，并排除私钥、个人指令和真实数据库。冻结锁文件安装后，打包仍允许补取 registry 元数据，避免全新 runner 的离线元数据缺失导致打包失败。
+ECS 使用 Alibaba Cloud Linux 3、Node 24.15.0、Nginx、systemd 和 SQLite。构建与测试均在 GitHub runner 完成；服务器只解压 Linux 发布包并运行服务，数据库固定存放于 `/var/lib/gamehall-lab`。打包脚本携带锁定的生产依赖，并排除私钥、个人指令和真实数据库。冻结锁文件安装后，打包仍允许补取 registry 元数据，避免全新 runner 的离线元数据缺失导致打包失败。已知工作区依赖使用编译产物实体化，相关链接改为归档内的相对链接，其他越界链接仍会阻止发布；打包后恢复源工作区的 pnpm 安装状态缓存，保留后续 Pages 构建所需的开发依赖。
 
 初次配置使用 `deploy/bootstrap-alinux.sh PUBLIC_IPV4 CI_PUBLIC_KEY_FILE`，再运行 `deploy/configure-https.sh PUBLIC_IPV4`。云安全组需要开放 TCP 80/443，SSH 使用独立密钥。HTTPS 使用 Let's Encrypt 的公网 IP 短期证书；systemd timer 每天检查两次续期，证书更新后验证并 reload Nginx。应用仍仅监听 `127.0.0.1:3000`，保留生产模式的 Secure Cookie 与 HTTPS 安全策略。
 

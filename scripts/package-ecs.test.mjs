@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { releaseMetadata, validateReleaseTree, validateWebBuild } from './package-ecs.mjs';
+import { materializeWorkspacePackages, releaseMetadata, relocatePnpmSelfLink, validateReleaseTree, validateWebBuild } from './package-ecs.mjs';
 
 async function fixture(t) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'gamehall-ecs-test-'));
@@ -48,6 +48,25 @@ test('rejects an escaping dependency symlink', async (t) => {
   }
 });
 
+test('relocates only the legacy pnpm self-link and still rejects other external links', { skip: process.platform === 'win32' }, async (t) => {
+  const directory = await fixture(t);
+  const release = path.join(directory, 'release');
+  const server = path.join(release, 'apps/server');
+  const source = path.join(directory, 'checkout/apps/server');
+  const scope = path.join(server, 'node_modules/.pnpm/node_modules/@gamehall');
+  await mkdir(scope, { recursive: true });
+  await mkdir(source, { recursive: true });
+  const link = path.join(scope, 'server');
+  await symlink(path.relative(scope, source), link);
+  await assert.rejects(validateReleaseTree(release), /symlink escapes/);
+  await relocatePnpmSelfLink(server, source);
+  assert.equal(await realpath(link), await realpath(server));
+  assert.equal(path.isAbsolute(await readlink(link)), false);
+  await validateReleaseTree(release);
+  await symlink(path.relative(scope, source), path.join(scope, 'unexpected-workspace'));
+  await assert.rejects(validateReleaseTree(release), /symlink escapes/);
+});
+
 test('rejects values that could inject commands into release.env', () => {
   const config = { revision: 'ecs-v1', simulateHealthFailure: false };
   const commit = 'a'.repeat(40);
@@ -55,4 +74,28 @@ test('rejects values that could inject commands into release.env', () => {
   assert.throws(() => releaseMetadata(config, commit, '123; command'), /Invalid ECS run ID/);
   assert.throws(() => releaseMetadata({ ...config, simulateHealthFailure: 'false' }, commit), /must be boolean/);
   assert.deepEqual(releaseMetadata(config, commit, '123'), { ...config, commit, run: '123' });
+});
+
+test('includes compiled workspace packages and relocates their hoisted links', { skip: process.platform === 'win32' }, async (t) => {
+  const directory = await fixture(t);
+  const release = path.join(directory, 'release');
+  const server = path.join(release, 'apps/server');
+  const sourceRoot = path.join(directory, 'checkout');
+  const direct = path.join(server, 'node_modules/@gamehall');
+  const hoisted = path.join(server, 'node_modules/.pnpm/node_modules/@gamehall');
+  await mkdir(direct, { recursive: true });
+  await mkdir(hoisted, { recursive: true });
+  for (const name of ['game-core', 'protocol']) {
+    const source = path.join(sourceRoot, 'packages', name);
+    await mkdir(path.join(source, 'dist'), { recursive: true });
+    await writeFile(path.join(source, 'dist/index.js'), 'export {};');
+    await writeFile(path.join(source, 'package.json'), JSON.stringify({ name: `@gamehall/${name}`, type: 'module', main: './dist/index.js' }));
+    await symlink(path.relative(direct, source), path.join(direct, name));
+    await symlink(path.relative(hoisted, source), path.join(hoisted, name));
+  }
+  await materializeWorkspacePackages(server, sourceRoot);
+  await validateReleaseTree(release);
+  for (const name of ['game-core', 'protocol']) {
+    assert.equal(await realpath(path.join(hoisted, name)), await realpath(path.join(direct, name)));
+  }
 });

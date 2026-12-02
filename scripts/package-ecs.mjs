@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -68,6 +68,66 @@ export async function validateReleaseTree(directory) {
   await visit(root);
 }
 
+export async function relocatePnpmSelfLink(server, sourceServer) {
+  // Legacy deploy may hoist the selected workspace package as a link back to
+  // its original checkout. Repair only that known self-reference; every other
+  // external link must still fail the complete release-tree validation.
+  const selfLink = path.join(server, 'node_modules/.pnpm/node_modules/@gamehall/server');
+  const info = await lstat(selfLink).catch((error) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!info) return;
+  if (!info.isSymbolicLink()) throw new Error('Unexpected pnpm server self-reference: expected a symlink');
+  const target = await realpath(selfLink);
+  const destination = await realpath(server);
+  if (target === destination) return;
+  if (target !== await realpath(sourceServer)) throw new Error('Unexpected pnpm server self-reference target');
+  await unlink(selfLink);
+  await symlink(path.relative(path.dirname(selfLink), destination), selfLink);
+}
+
+export async function materializeWorkspacePackages(server, sourceRoot) {
+  const destinations = new Map();
+  for (const name of ['game-core', 'protocol']) {
+    const source = await realpath(path.join(sourceRoot, 'packages', name));
+    const destination = path.join(server, 'node_modules/@gamehall', name);
+    const info = await lstat(destination);
+    if (info.isSymbolicLink()) {
+      if (await realpath(destination) !== source) throw new Error(`Unexpected workspace dependency target: @gamehall/${name}`);
+      await unlink(destination);
+      await mkdir(destination);
+      await requireFile(path.join(source, 'dist/index.js'));
+      await cp(path.join(source, 'dist'), path.join(destination, 'dist'), { recursive: true });
+      const manifest = JSON.parse(await readFile(path.join(source, 'package.json'), 'utf8'));
+      if (manifest.name !== `@gamehall/${name}`) throw new Error('Unexpected workspace package identity');
+      const { name: packageName, version, type, license } = manifest;
+      await writeFile(path.join(destination, 'package.json'), JSON.stringify({
+        name: packageName, version, private: true, type, license,
+        main: './dist/index.js', types: './dist/index.d.ts', exports: { '.': './dist/index.js' },
+      }, null, 2) + '\n');
+    } else if (!info.isDirectory()) {
+      throw new Error(`Unexpected workspace dependency entry: @gamehall/${name}`);
+    }
+    destinations.set(source, await realpath(destination));
+  }
+  async function relocate(folder) {
+    for (const entry of await readdir(folder, { withFileTypes: true })) {
+      const filename = path.join(folder, entry.name);
+      if (entry.isSymbolicLink()) {
+        const destination = destinations.get(await realpath(filename));
+        if (destination) {
+          await unlink(filename);
+          await symlink(path.relative(path.dirname(filename), destination), filename);
+        }
+      } else if (entry.isDirectory()) {
+        await relocate(filename);
+      }
+    }
+  }
+  await relocate(path.join(server, 'node_modules'));
+}
+
 async function packageEcs() {
   if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('Build the ECS archive on Linux x64 (the GitHub Ubuntu runner)');
   const [major, minor] = process.versions.node.split('.').map(Number);
@@ -96,9 +156,19 @@ async function packageEcs() {
     // a frozen install. Permit those requests while keeping versions frozen.
     const workspaceModulesPath = path.join(repository, 'node_modules/.modules.yaml');
     const workspaceModulesBefore = await readFile(workspaceModulesPath);
+    // Legacy deploy also writes its --prod selection into the source workspace
+    // status cache. Restore that cache so a later pnpm exec does not reinstall
+    // the original workspace with development dependencies removed.
+    const workspaceStatePath = path.join(repository, 'node_modules/.pnpm-workspace-state-v1.json');
+    const workspaceStateBefore = await readFile(workspaceStatePath).catch((error) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
     try {
       run('pnpm', ['--filter', '@gamehall/server', 'deploy', '--prod', '--legacy', '--frozen-lockfile', '--ignore-scripts', server]);
     } finally {
+      if (workspaceStateBefore !== null) await writeFile(workspaceStatePath, workspaceStateBefore);
+      else await rm(workspaceStatePath, { force: true });
       if (!workspaceModulesBefore.equals(await readFile(workspaceModulesPath))) {
         throw new Error('ECS deployment changed workspace dependency metadata; restore the full workspace install before building Pages');
       }
@@ -116,6 +186,8 @@ async function packageEcs() {
     for (const name of ['.modules.yaml', '.pnpm-workspace-state-v1.json', '.pnpm/lock.yaml']) {
       await rm(path.join(server, 'node_modules', name), { force: true });
     }
+    await relocatePnpmSelfLink(server, path.join(repository, 'apps/server'));
+    await materializeWorkspacePackages(server, repository);
     const web = path.join(release, 'apps/web/dist');
     await cp(webSource, web, { recursive: true });
     await writeFile(path.join(web, 'index.html'), html.replace(/<title>[^<]*<\/title>/, `<title>GameHall | ${record.revision}</title>`));
@@ -133,7 +205,7 @@ async function packageEcs() {
     run(process.execPath, ['--check', path.join(server, 'dist/index.js')]);
     // Resolve the external runtime imports without starting a server.
     run(process.execPath, ['--input-type=module', '-e',
-      `import { createRequire } from 'node:module'; const require = createRequire(${JSON.stringify(path.join(server, 'package.json'))}); for (const name of ${JSON.stringify(Object.keys(serverPackage.dependencies).filter((name) => !name.startsWith('@gamehall/')))}) require.resolve(name);`,
+      `import { createRequire } from 'node:module'; const require = createRequire(${JSON.stringify(path.join(server, 'package.json'))}); for (const name of ${JSON.stringify(Object.keys(serverPackage.dependencies))}) require.resolve(name);`,
     ]);
     await mkdir(output, { recursive: true });
     run('tar', ['--create', '--gzip', '--file', partialArchive, '--directory', release, '.']);
@@ -148,6 +220,6 @@ async function packageEcs() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   await packageEcs();
 }
