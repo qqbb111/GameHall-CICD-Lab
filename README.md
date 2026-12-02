@@ -397,6 +397,20 @@ Web 测试最多并行使用 4 个 worker，测试文件彼此隔离，避免同
 
 ## 部署
 
+### 课程 ECS 自动部署
+
+此仓库是独立的课程实验副本。`.github/workflows/ci.yml` 在 push/PR 时运行 Ubuntu、Windows 完整检查；仅 main push 且两个平台通过后，分别发布 Pages 和 ECS。ECS 使用根路径构建，Pages 使用项目子路径，两个产物分开生成。
+
+ECS 使用 Alibaba Cloud Linux 3、Node 24.15.0、Nginx、systemd 和 SQLite。构建与测试均在 GitHub runner 完成；服务器只解压 Linux 发布包并运行服务，数据库固定存放于 `/var/lib/gamehall-lab`。打包脚本携带锁定的生产依赖，并排除私钥、个人指令和真实数据库。
+
+初次配置使用 `deploy/bootstrap-alinux.sh PUBLIC_IPV4 CI_PUBLIC_KEY_FILE`，再运行 `deploy/configure-https.sh PUBLIC_IPV4`。云安全组需要开放 TCP 80/443，SSH 使用独立密钥。HTTPS 使用 Let's Encrypt 的公网 IP 短期证书；systemd timer 每天检查两次续期，证书更新后验证并 reload Nginx。应用仍仅监听 `127.0.0.1:3000`，保留生产模式的 Secure Cookie 与 HTTPS 安全策略。
+
+仓库 Actions Secrets：`ECS_HOST`、`ECS_USER`（`gamehall-deploy`）、`ECS_SSH_KEY`、`ECS_KNOWN_HOSTS`；仓库变量 `ECS_PUBLIC_HOST` 用于环境链接。CI 密钥与本机 root 管理密钥分离；部署用户只允许 sudo 重启 `gamehall-lab.service`。服务以另一普通用户 `gamehall` 运行。
+
+`scripts/package-ecs.mjs` 读取 `ci-lab/ecs.json` 并生成归档、SHA256、提交 SHA、Actions run ID 与修订号。部署脚本按版本保存目录，原子切换 `current`，重启后检查 `/health` 必须为 HTTP 200 和 `ok`，且 `/api/version` 必须匹配本次提交。健康检查失败时切回上一版本、重新验证，并让工作流保持失败状态。首次发布没有旧版本时会明确报告无法回滚；回滚不覆盖独立 SQLite 数据目录，后续涉及数据库结构变更时仍需设计兼容迁移。
+
+课程验收入口：`/`、`/api/hello`、`/health`、`/api/version` 和 `/deployment.json`。`ci-lab/ecs.json` 的修订号用于验证更新；`simulateHealthFailure` 仅用于隔离实验副本的 503 回滚演练，正常值为 `false`。
+
 项目提供 [`render.yaml`](render.yaml) 作为 Render 单实例 Web Service 配置。部署后可用 `/healthz` 检查服务状态。
 
 默认配置适合临时试玩：免费实例会休眠，SQLite 位于实例本地且没有持久磁盘，重启、休眠或重新部署可能清空游客、房间和对局数据。

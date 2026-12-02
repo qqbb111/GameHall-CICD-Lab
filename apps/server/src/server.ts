@@ -164,6 +164,27 @@ export function createGameHallServer(configOverrides: Partial<ServerConfig> = {}
     else response.json({ ok: true });
   });
 
+  // The isolated course deployment records its immutable release identity.
+  const release = {
+    revision: process.env.GAMEHALL_LAB_REVISION ?? 'development',
+    commit: process.env.GAMEHALL_LAB_COMMIT ?? 'local',
+    runId: process.env.GAMEHALL_LAB_RUN_ID ?? 'local',
+  };
+  const simulateHealthFailure = process.env.GAMEHALL_LAB_HEALTH_FAILURE === '1';
+  app.get('/health', (_request, response) => {
+    response.setHeader('Cache-Control', 'no-store');
+    response.status(closing || simulateHealthFailure ? 503 : 200)
+      .type('text/plain').send(closing || simulateHealthFailure ? 'not ready' : 'ok');
+  });
+  app.get('/api/hello', (_request, response) => {
+    response.setHeader('Cache-Control', 'no-store');
+    response.json({ message: 'Hello from GameHall CI/CD Lab', ...release });
+  });
+  app.get('/api/version', (_request, response) => {
+    response.setHeader('Cache-Control', 'no-store');
+    response.json(release);
+  });
+
   app.post('/api/session', (request, response) => {
     response.setHeader('Cache-Control', 'no-store');
     const nowMs = Date.now();

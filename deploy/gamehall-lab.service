@@ -1,0 +1,28 @@
+[Unit]
+Description=GameHall CI/CD course application
+After=network.target
+
+[Service]
+Type=simple
+User=gamehall
+Group=gamehall
+WorkingDirectory=/srv/gamehall-lab/current/apps/server
+Environment=NODE_ENV=production
+Environment=HOST=127.0.0.1
+Environment=PORT=3000
+Environment=DATABASE_PATH=/var/lib/gamehall-lab/gamehall.sqlite
+EnvironmentFile=/etc/gamehall-lab.env
+EnvironmentFile=/srv/gamehall-lab/current/release.env
+ExecStart=/usr/local/bin/node --max-old-space-size=512 /srv/gamehall-lab/current/apps/server/dist/index.js
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/gamehall-lab
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,4 +1,4 @@
-name: GameHall CI and Pages
+name: GameHall CI, Pages and ECS
 
 on:
   push:
@@ -39,6 +39,23 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Lint, typecheck, test, build and load smoke
         run: pnpm verify:full
+      - name: Validate release package boundaries
+        run: node --test scripts/package-ecs.test.mjs
+      - name: Build Linux ECS release
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          pnpm --filter @gamehall/web exec vite build --base /
+          node scripts/package-ecs.mjs
+      - name: Upload ECS release
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ecs-release
+          path: |
+            dist/ecs-release.tar.gz
+            dist/ecs-release.tar.gz.sha256
+          if-no-files-found: error
       - name: Build Pages frontend and validate entry
         if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
@@ -69,3 +86,48 @@ jobs:
       - name: Deploy verified frontend
         id: deployment
         uses: actions/deploy-pages@v4
+
+  deploy-ecs:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: gamehall-ecs-production
+      cancel-in-progress: false
+    environment:
+      name: ecs-lab
+      url: https://${{ vars.ECS_PUBLIC_HOST }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ecs-release
+          path: release
+      - name: Upload, activate, check health and roll back on failure
+        shell: bash
+        env:
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_USER: ${{ secrets.ECS_USER }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          ECS_KNOWN_HOSTS: ${{ secrets.ECS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test -n "$ECS_HOST"
+          test -n "$ECS_USER"
+          install -d -m 700 "$HOME/.ssh"
+          trap 'rm -f "$HOME/.ssh/gamehall_ecs"' EXIT
+          printf '%s\n' "$ECS_SSH_KEY" > "$HOME/.ssh/gamehall_ecs"
+          printf '%s\n' "$ECS_KNOWN_HOSTS" > "$HOME/.ssh/gamehall_known_hosts"
+          chmod 600 "$HOME/.ssh/gamehall_ecs" "$HOME/.ssh/gamehall_known_hosts"
+          ssh_options=(-i "$HOME/.ssh/gamehall_ecs" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/gamehall_known_hosts" -o ConnectTimeout=15)
+          release_id="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          cd release
+          sha256sum --check ecs-release.tar.gz.sha256
+          checksum=$(sha256sum ecs-release.tar.gz | cut -d' ' -f1)
+          rsync -az --checksum -e "ssh -i $HOME/.ssh/gamehall_ecs -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/gamehall_known_hosts -o ConnectTimeout=15" ecs-release.tar.gz "$ECS_USER@$ECS_HOST:/srv/gamehall-lab/incoming/$release_id.tar.gz"
+          ssh "${ssh_options[@]}" "$ECS_USER@$ECS_HOST" "/usr/local/bin/gamehall-lab-deploy $release_id $checksum"
+          test "$(curl --fail --silent --show-error --max-time 15 "https://$ECS_HOST/health")" = ok
+          curl --fail --silent --show-error --max-time 15 "https://$ECS_HOST/api/version" |
+            node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{const v=JSON.parse(s);console.log(JSON.stringify(v));if(v.commit!==process.env.GITHUB_SHA)process.exit(1)})'
+          curl --fail --silent --show-error --max-time 15 "https://$ECS_HOST/deployment.json" |
+            node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{const v=JSON.parse(s);console.log(JSON.stringify(v));if(v.commit!==process.env.GITHUB_SHA)process.exit(1)})'
