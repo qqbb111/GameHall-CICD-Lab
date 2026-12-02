@@ -92,7 +92,17 @@ async function packageEcs() {
     await mkdir(path.dirname(server), { recursive: true });
     // pnpm 11's legacy deploy supports this non-injected workspace and creates
     // a self-contained production dependency tree from the installed lockfile.
-    run('pnpm', ['--filter', '@gamehall/server', '--prod', 'deploy', '--legacy', '--offline', '--frozen-lockfile', '--ignore-scripts', server]);
+    // It can still request registry metadata on a fresh CI runner, even after
+    // a frozen install. Permit those requests while keeping versions frozen.
+    const workspaceModulesPath = path.join(repository, 'node_modules/.modules.yaml');
+    const workspaceModulesBefore = await readFile(workspaceModulesPath);
+    try {
+      run('pnpm', ['--filter', '@gamehall/server', 'deploy', '--prod', '--legacy', '--frozen-lockfile', '--ignore-scripts', server]);
+    } finally {
+      if (!workspaceModulesBefore.equals(await readFile(workspaceModulesPath))) {
+        throw new Error('ECS deployment changed workspace dependency metadata; restore the full workspace install before building Pages');
+      }
+    }
     for (const entry of await readdir(server)) {
       if (entry !== 'node_modules') await rm(path.join(server, entry), { recursive: true, force: true });
     }
